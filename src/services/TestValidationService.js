@@ -1,19 +1,20 @@
-const { RDRecord, BenchTest, MotorModel } = require('../models');
+const { RDRecord, BenchTest, MotorModel, SupplyOrder } = require("../models");
+const { Op } = require("sequelize");
 
 class TestValidationService {
   static async evaluateTestResult(benchTest) {
     const rdRecord = await RDRecord.findOne({
-      where: { motorModelId: benchTest.motorModelId }
+      where: { motorModelId: benchTest.motorModelId },
     });
 
     if (!rdRecord) {
-      throw new Error('该电机型号未关联研发记录，无法进行测试评估');
+      throw new Error("该电机型号未关联研发记录，无法进行测试评估");
     }
 
     const targets = {
       powerDensity: rdRecord.targetPowerDensity,
       controlResponse: rdRecord.targetControlResponse,
-      lifespan: rdRecord.targetLifespan
+      lifespan: rdRecord.targetLifespan,
     };
 
     benchTest.evaluateTest(targets);
@@ -21,15 +22,21 @@ class TestValidationService {
     if (!benchTest.overallPass) {
       const failedItems = [];
       if (!benchTest.powerDensityPass) {
-        failedItems.push(`功率密度不达标: 实测${benchTest.measuredPowerDensity} kW/kg，目标≥${targets.powerDensity} kW/kg`);
+        failedItems.push(
+          `功率密度不达标: 实测${benchTest.measuredPowerDensity} kW/kg，目标≥${targets.powerDensity} kW/kg`,
+        );
       }
       if (!benchTest.controlResponsePass) {
-        failedItems.push(`控制响应不达标: 实测${benchTest.measuredControlResponse}ms，目标≤${targets.controlResponse}ms`);
+        failedItems.push(
+          `控制响应不达标: 实测${benchTest.measuredControlResponse}ms，目标≤${targets.controlResponse}ms`,
+        );
       }
       if (!benchTest.lifespanPass) {
-        failedItems.push(`寿命不达标: 实测${benchTest.measuredLifespan}小时，目标≥${targets.lifespan}小时`);
+        failedItems.push(
+          `寿命不达标: 实测${benchTest.measuredLifespan}小时，目标≥${targets.lifespan}小时`,
+        );
       }
-      benchTest.failureReason = failedItems.join('; ');
+      benchTest.failureReason = failedItems.join("; ");
     }
 
     await benchTest.save();
@@ -44,12 +51,12 @@ class TestValidationService {
 
     const allTests = await BenchTest.findAll({
       where: { motorModelId },
-      order: [['testRound', 'DESC']]
+      order: [["testRound", "DESC"]],
     });
 
     if (allTests.length === 0) {
-      if (motorModel.status === 'testing') {
-        motorModel.status = 'rnd';
+      if (motorModel.status === "testing") {
+        motorModel.status = "rnd";
         await motorModel.save();
       }
       return;
@@ -58,9 +65,9 @@ class TestValidationService {
     const latestTest = allTests[0];
 
     if (latestTest.overallPass) {
-      motorModel.status = 'qualified';
+      motorModel.status = "qualified";
     } else {
-      motorModel.status = 'testing';
+      motorModel.status = "testing";
     }
 
     await motorModel.save();
@@ -69,28 +76,103 @@ class TestValidationService {
   static async canEnterProduction(motorModelId) {
     const motorModel = await MotorModel.findByPk(motorModelId);
     if (!motorModel) {
-      return { allowed: false, reason: '电机型号不存在' };
+      return { allowed: false, reason: "电机型号不存在" };
     }
 
-    if (motorModel.status !== 'qualified') {
-      return {
-        allowed: false,
-        reason: `电机当前状态为"${motorModel.getStatusText()}"，需先通过台架测试验证`
-      };
-    }
-
-    const passedTests = await BenchTest.findAll({
-      where: {
-        motorModelId,
-        overallPass: true
-      }
+    const allTests = await BenchTest.findAll({
+      where: { motorModelId },
+      order: [["testRound", "ASC"]],
     });
 
-    if (passedTests.length === 0) {
+    if (allTests.length === 0) {
       return {
         allowed: false,
-        reason: '没有通过的台架测试记录，无法进入小批量供货阶段'
+        reason:
+          "该型号没有任何台架测试记录，必须先完成至少一轮台架测试才能进入供货阶段",
       };
+    }
+
+    const latestTest = allTests[allTests.length - 1];
+    if (!latestTest.overallPass) {
+      const failedItems = [];
+      if (!latestTest.powerDensityPass) failedItems.push("功率密度");
+      if (!latestTest.controlResponsePass) failedItems.push("控制响应");
+      if (!latestTest.lifespanPass) failedItems.push("寿命");
+      return {
+        allowed: false,
+        reason: `最新第${latestTest.testRound}轮台架测试未通过（${failedItems.join("、")}未达标），需打回继续调试，不能进入小批量供货`,
+      };
+    }
+
+    if (
+      motorModel.status !== "qualified" &&
+      motorModel.status !== "production"
+    ) {
+      return {
+        allowed: false,
+        reason: `电机当前状态为"${motorModel.getStatusText()}"，需先通过台架测试验证达到"验证通过"状态`,
+      };
+    }
+
+    return { allowed: true };
+  }
+
+  static async canTransitionToStatus(motorModelId, targetStatus) {
+    const motorModel = await MotorModel.findByPk(motorModelId);
+    if (!motorModel) {
+      return { allowed: false, reason: "电机型号不存在" };
+    }
+
+    const currentStatus = motorModel.status;
+
+    if (targetStatus === "obsolete") {
+      return { allowed: true };
+    }
+
+    if (targetStatus === "qualified" || targetStatus === "production") {
+      const allTests = await BenchTest.findAll({
+        where: { motorModelId },
+        order: [["testRound", "ASC"]],
+      });
+
+      if (allTests.length === 0) {
+        return {
+          allowed: false,
+          reason:
+            '该型号没有任何台架测试记录，不能变更为"验证通过"或"批量供货"状态',
+        };
+      }
+
+      const latestTest = allTests[allTests.length - 1];
+      if (!latestTest.overallPass) {
+        const failedItems = [];
+        if (!latestTest.powerDensityPass) failedItems.push("功率密度");
+        if (!latestTest.controlResponsePass) failedItems.push("控制响应");
+        if (!latestTest.lifespanPass) failedItems.push("寿命");
+        return {
+          allowed: false,
+          reason: `最新第${latestTest.testRound}轮台架测试未通过（${failedItems.join("、")}未达标），不能变更为"验证通过"或"批量供货"状态，需打回继续调试`,
+        };
+      }
+    }
+
+    if (targetStatus === "rnd") {
+      if (currentStatus === "production") {
+        const activeOrders = await SupplyOrder.count({
+          where: {
+            motorModelId,
+            status: {
+              [Op.in]: ["pending", "producing", "shipped"],
+            },
+          },
+        });
+        if (activeOrders > 0) {
+          return {
+            allowed: false,
+            reason: `该型号存在${activeOrders}张未完成的供货订单，不能退回"研发中"状态`,
+          };
+        }
+      }
     }
 
     return { allowed: true };
@@ -98,27 +180,27 @@ class TestValidationService {
 
   static async getTestTargets(motorModelId) {
     const rdRecord = await RDRecord.findOne({
-      where: { motorModelId }
+      where: { motorModelId },
     });
 
     if (!rdRecord) {
-      throw new Error('未找到该型号的研发记录');
+      throw new Error("未找到该型号的研发记录");
     }
 
     return {
       targetPowerDensity: rdRecord.targetPowerDensity,
       targetControlResponse: rdRecord.targetControlResponse,
-      targetLifespan: rdRecord.targetLifespan
+      targetLifespan: rdRecord.targetLifespan,
     };
   }
 
   static async getTestHistory(motorModelId) {
     const tests = await BenchTest.findAll({
       where: { motorModelId },
-      order: [['testRound', 'ASC']]
+      order: [["testRound", "ASC"]],
     });
 
-    const history = tests.map(test => ({
+    const history = tests.map((test) => ({
       round: test.testRound,
       testCode: test.testCode,
       testDate: test.testDate,
@@ -126,18 +208,21 @@ class TestValidationService {
       measuredControlResponse: test.measuredControlResponse,
       measuredLifespan: test.measuredLifespan,
       overallPass: test.overallPass,
-      failureReason: test.failureReason
+      failureReason: test.failureReason,
     }));
 
-    const passCount = tests.filter(t => t.overallPass).length;
-    const firstPassIndex = tests.findIndex(t => t.overallPass);
+    const passCount = tests.filter((t) => t.overallPass).length;
+    const firstPassIndex = tests.findIndex((t) => t.overallPass);
 
     return {
       totalRounds: tests.length,
       passCount,
       firstPassRound: firstPassIndex >= 0 ? firstPassIndex + 1 : null,
-      passRate: tests.length > 0 ? (passCount / tests.length * 100).toFixed(2) + '%' : '0%',
-      history
+      passRate:
+        tests.length > 0
+          ? ((passCount / tests.length) * 100).toFixed(2) + "%"
+          : "0%",
+      history,
     };
   }
 }
