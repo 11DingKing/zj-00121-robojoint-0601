@@ -1,0 +1,246 @@
+const { SupplyOrder, MotorModel } = require('../models');
+const TestValidationService = require('./TestValidationService');
+const { Op, fn, col } = require('sequelize');
+
+class ProductionControlService {
+  static async createSupplyOrder(orderData) {
+    const validation = await TestValidationService.canEnterProduction(orderData.motorModelId);
+    if (!validation.allowed) {
+      throw new Error(validation.reason);
+    }
+
+    const motorModel = await MotorModel.findByPk(orderData.motorModelId);
+    if (!motorModel) {
+      throw new Error('电机型号不存在');
+    }
+
+    const productionPeriod = orderData.productionPeriod || this.getCurrentPeriod();
+    const capacityCheck = await this.checkCapacity(
+      orderData.motorModelId,
+      orderData.quantity,
+      productionPeriod
+    );
+
+    if (!capacityCheck.allowed) {
+      throw new Error(capacityCheck.reason);
+    }
+
+    const order = await SupplyOrder.create({
+      ...orderData,
+      productionPeriod,
+      status: 'pending'
+    });
+
+    if (motorModel.status === 'qualified') {
+      motorModel.status = 'production';
+      await motorModel.save();
+    }
+
+    return order;
+  }
+
+  static async checkCapacity(motorModelId, requestedQuantity, productionPeriod) {
+    const motorModel = await MotorModel.findByPk(motorModelId);
+    if (!motorModel) {
+      return { allowed: false, reason: '电机型号不存在' };
+    }
+
+    const capacity = motorModel.productionCapacity;
+
+    const existingOrders = await SupplyOrder.findAll({
+      where: {
+        motorModelId,
+        productionPeriod,
+        status: { [Op.ne]: 'cancelled' }
+      }
+    });
+
+    const allocatedQuantity = existingOrders.reduce((sum, order) => sum + order.quantity, 0);
+    const remainingCapacity = capacity - allocatedQuantity;
+
+    if (requestedQuantity > remainingCapacity) {
+      return {
+        allowed: false,
+        reason: `产能不足：${productionPeriod}期产能上限为${capacity}台，已分配${allocatedQuantity}台，剩余${remainingCapacity}台，请求${requestedQuantity}台超出产能`,
+        currentAllocation: {
+          capacity,
+          allocated: allocatedQuantity,
+          remaining: remainingCapacity,
+          requested: requestedQuantity
+        }
+      };
+    }
+
+    return {
+      allowed: true,
+      currentAllocation: {
+        capacity,
+        allocated: allocatedQuantity,
+        remaining: remainingCapacity,
+        requested: requestedQuantity
+      }
+    };
+  }
+
+  static async getPeriodCapacity(motorModelId, productionPeriod) {
+    const motorModel = await MotorModel.findByPk(motorModelId);
+    if (!motorModel) {
+      throw new Error('电机型号不存在');
+    }
+
+    const existingOrders = await SupplyOrder.findAll({
+      where: {
+        motorModelId,
+        productionPeriod,
+        status: { [Op.ne]: 'cancelled' }
+      }
+    });
+
+    const allocatedQuantity = existingOrders.reduce((sum, order) => sum + order.quantity, 0);
+
+    return {
+      modelCode: motorModel.modelCode,
+      modelName: motorModel.name,
+      productionPeriod,
+      capacity: motorModel.productionCapacity,
+      allocated: allocatedQuantity,
+      remaining: motorModel.productionCapacity - allocatedQuantity,
+      utilization: ((allocatedQuantity / motorModel.productionCapacity) * 100).toFixed(2) + '%',
+      orders: existingOrders.map(o => ({
+        orderCode: o.orderCode,
+        factoryName: o.factoryName,
+        quantity: o.quantity,
+        status: o.getStatusText()
+      }))
+    };
+  }
+
+  static async getCumulativeSupply(motorModelId, startPeriod, endPeriod) {
+    const where = {
+      motorModelId,
+      status: { [Op.ne]: 'cancelled' }
+    };
+
+    if (startPeriod) {
+      where.productionPeriod = where.productionPeriod || {};
+      where.productionPeriod[Op.gte] = startPeriod;
+    }
+
+    if (endPeriod) {
+      where.productionPeriod = where.productionPeriod || {};
+      where.productionPeriod[Op.lte] = endPeriod;
+    }
+
+    const orders = await SupplyOrder.findAll({ where });
+
+    const totalQuantity = orders.reduce((sum, o) => sum + o.quantity, 0);
+    const deliveredQuantity = orders
+      .filter(o => o.status === 'delivered')
+      .reduce((sum, o) => sum + o.quantity, 0);
+
+    return {
+      totalQuantity,
+      deliveredQuantity,
+      pendingQuantity: totalQuantity - deliveredQuantity,
+      orderCount: orders.length,
+      orders: orders.map(o => ({
+        orderCode: o.orderCode,
+        factoryName: o.factoryName,
+        quantity: o.quantity,
+        productionPeriod: o.productionPeriod,
+        status: o.getStatusText(),
+        isArrived: o.isArrived
+      }))
+    };
+  }
+
+  static async updateOrderStatus(orderId, newStatus, arrivalInfo = {}) {
+    const order = await SupplyOrder.findByPk(orderId);
+    if (!order) {
+      throw new Error('订单不存在');
+    }
+
+    const validTransitions = {
+      pending: ['producing', 'cancelled'],
+      producing: ['shipped', 'cancelled'],
+      shipped: ['delivered', 'cancelled'],
+      delivered: [],
+      cancelled: []
+    };
+
+    if (!validTransitions[order.status].includes(newStatus)) {
+      throw new Error(`无法从"${order.getStatusText()}"变更为"${this.getStatusText(newStatus)}"`);
+    }
+
+    order.status = newStatus;
+
+    if (newStatus === 'delivered') {
+      order.isArrived = true;
+      order.arrivalDate = arrivalInfo.arrivalDate || new Date();
+      order.actualDeliveryDate = order.arrivalDate;
+    }
+
+    if (newStatus === 'shipped') {
+      order.actualDeliveryDate = arrivalInfo.shipDate || new Date();
+    }
+
+    await order.save();
+    return order;
+  }
+
+  static async getFactorySupplyStats(startDate, endDate) {
+    const where = {
+      status: { [Op.ne]: 'cancelled' }
+    };
+
+    if (startDate) {
+      where.orderDate = where.orderDate || {};
+      where.orderDate[Op.gte] = startDate;
+    }
+
+    if (endDate) {
+      where.orderDate = where.orderDate || {};
+      where.orderDate[Op.lte] = endDate;
+    }
+
+    const stats = await SupplyOrder.findAll({
+      where,
+      attributes: [
+        'factoryName',
+        [fn('SUM', col('quantity')), 'totalQuantity'],
+        [fn('COUNT', col('id')), 'orderCount']
+      ],
+      group: ['factoryName'],
+      order: [[fn('SUM', col('quantity')), 'DESC']]
+    });
+
+    const totalAll = stats.reduce((sum, s) => sum + parseInt(s.dataValues.totalQuantity), 0);
+
+    return stats.map(s => ({
+      factoryName: s.dataValues.factoryName,
+      totalQuantity: parseInt(s.dataValues.totalQuantity),
+      orderCount: parseInt(s.dataValues.orderCount),
+      percentage: totalAll > 0
+        ? ((parseInt(s.dataValues.totalQuantity) / totalAll) * 100).toFixed(2) + '%'
+        : '0%'
+    }));
+  }
+
+  static getCurrentPeriod() {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  static getStatusText(status) {
+    const statusMap = {
+      pending: '待排产',
+      producing: '生产中',
+      shipped: '已发货',
+      delivered: '已到货',
+      cancelled: '已取消'
+    };
+    return statusMap[status] || status;
+  }
+}
+
+module.exports = ProductionControlService;
