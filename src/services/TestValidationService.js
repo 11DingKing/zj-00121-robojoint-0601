@@ -62,10 +62,16 @@ class TestValidationService {
       return;
     }
 
+    if (motorModel.status === "recall_suspended") {
+      return;
+    }
+
     const latestTest = allTests[0];
 
     if (latestTest.overallPass) {
-      motorModel.status = "qualified";
+      if (motorModel.status !== "production") {
+        motorModel.status = "qualified";
+      }
     } else {
       motorModel.status = "testing";
     }
@@ -236,6 +242,9 @@ class TestValidationService {
       order: [["testRound", "ASC"]],
     });
 
+    const originalTests = tests.filter((t) => !t.recallId);
+    const retestRounds = tests.filter((t) => t.recallId);
+
     const history = tests.map((test) => ({
       round: test.testRound,
       testCode: test.testCode,
@@ -245,18 +254,23 @@ class TestValidationService {
       measuredLifespan: test.measuredLifespan,
       overallPass: test.overallPass,
       failureReason: test.failureReason,
+      isRecallRetest: !!test.recallId,
     }));
 
-    const passCount = tests.filter((t) => t.overallPass).length;
-    const firstPassIndex = tests.findIndex((t) => t.overallPass);
+    const passCount = originalTests.filter((t) => t.overallPass).length;
+    const firstPassIndex = originalTests.findIndex((t) => t.overallPass);
 
     return {
       totalRounds: tests.length,
+      totalOriginalRounds: originalTests.length,
+      totalRetestRounds: retestRounds.length,
       passCount,
       firstPassRound: firstPassIndex >= 0 ? firstPassIndex + 1 : null,
+      baselineFirstPass:
+        originalTests.length > 0 ? originalTests[0].overallPass : false,
       passRate:
-        tests.length > 0
-          ? ((passCount / tests.length) * 100).toFixed(2) + "%"
+        originalTests.length > 0
+          ? ((passCount / originalTests.length) * 100).toFixed(2) + "%"
           : "0%",
       history,
     };

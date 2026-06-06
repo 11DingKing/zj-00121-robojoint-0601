@@ -249,6 +249,16 @@ class RecallService {
           isAcceptingOrders: false,
           recallSuspendedReason: `召回后重新台架验证（原召回：${recall.recallCode}）`,
         });
+        const rdRecord = await RDRecord.findOne({
+          where: { motorModelId: motorModel.id, deletedAt: null },
+        });
+        if (rdRecord && rdRecord.currentPhase === "completed") {
+          await rdRecord.update({
+            currentPhase: "testing",
+            progress: Math.min(rdRecord.progress, 80),
+            actualEndDate: null,
+          });
+        }
         break;
 
       case "resumed":

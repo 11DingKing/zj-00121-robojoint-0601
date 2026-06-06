@@ -47,6 +47,7 @@ const benchTestSchema = Joi.object({
   measuredLifespan: Joi.number().integer().positive().required(),
   improvementSuggestions: Joi.string().allow(""),
   testReport: Joi.string().allow(""),
+  recallId: Joi.number().integer().allow(null),
 });
 
 const supplyOrderSchema = Joi.object({

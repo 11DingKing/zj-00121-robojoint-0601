@@ -43,6 +43,13 @@ class StatisticsService {
           as: "rdRecord",
           attributes: ["currentPhase", "progress"],
         },
+        {
+          model: Recall,
+          as: "recalls",
+          attributes: ["id", "status", "modelStatusAfterRecall"],
+          where: { status: ["initiated", "in_progress", "completed"] },
+          required: false,
+        },
       ],
     });
 
@@ -51,6 +58,7 @@ class StatisticsService {
       testing: "测试中",
       qualified: "验证通过",
       production: "批量供货",
+      recall_suspended: "召回暂停",
       obsolete: "已淘汰",
     };
 
@@ -66,7 +74,20 @@ class StatisticsService {
     const phaseDistribution = {};
 
     for (const model of models) {
-      const statusText = statusMap[model.status] || model.status;
+      let effectiveStatus = model.status;
+      const hasActiveRecall = model.recalls && model.recalls.length > 0;
+
+      if (model.status === "recall_suspended" && hasActiveRecall) {
+        const latestRecall = model.recalls[model.recalls.length - 1];
+        if (
+          latestRecall.status === "completed" &&
+          latestRecall.modelStatusAfterRecall === "re_testing"
+        ) {
+          effectiveStatus = "testing";
+        }
+      }
+
+      const statusText = statusMap[effectiveStatus] || effectiveStatus;
       distribution[statusText] = distribution[statusText] || {
         count: 0,
         models: [],
@@ -80,6 +101,7 @@ class StatisticsService {
         applicablePart: model.getApplicablePartText(),
         rdPhase: model.rdRecord ? phaseMap[model.rdRecord.currentPhase] : null,
         progress: model.rdRecord ? model.rdRecord.progress : 0,
+        underRecall: hasActiveRecall,
       });
 
       if (model.rdRecord) {
@@ -99,7 +121,13 @@ class StatisticsService {
   static async getOverallFirstPassRate() {
     const allTests = await BenchTest.findAll({
       where: { deletedAt: null },
-      attributes: ["motorModelId", "testRound", "overallPass"],
+      attributes: [
+        "id",
+        "motorModelId",
+        "testRound",
+        "overallPass",
+        "recallId",
+      ],
       order: [
         ["motorModelId", "ASC"],
         ["testRound", "ASC"],
@@ -128,8 +156,13 @@ class StatisticsService {
 
     for (const [modelId, tests] of Object.entries(modelTestGroups)) {
       const model = await MotorModel.findByPk(modelId);
-      const firstTest = tests[0];
-      const isFirstPass = firstTest.overallPass;
+      const originalTests = tests.filter((t) => !t.recallId);
+      const baselineFirstTest =
+        originalTests.length > 0 ? originalTests[0] : null;
+      const isFirstPass = baselineFirstTest
+        ? baselineFirstTest.overallPass
+        : false;
+      const hasRecallRetest = tests.some((t) => t.recallId);
 
       if (isFirstPass) {
         firstPassCount++;
@@ -139,10 +172,14 @@ class StatisticsService {
         modelId: parseInt(modelId),
         modelCode: model ? model.modelCode : "未知",
         modelName: model ? model.name : "未知",
-        firstTestRound: firstTest.testRound,
-        firstTestPass: isFirstPass,
-        totalTestRounds: tests.length,
-        eventuallyPassed: tests.some((t) => t.overallPass),
+        baselineFirstTestRound: baselineFirstTest
+          ? baselineFirstTest.testRound
+          : null,
+        baselineFirstTestPass: isFirstPass,
+        totalOriginalTestRounds: originalTests.length,
+        totalRetestRounds: tests.length - originalTests.length,
+        hasRecallRetest,
+        eventuallyPassed: originalTests.some((t) => t.overallPass),
       });
     }
 
@@ -173,19 +210,31 @@ class StatisticsService {
         passCount: 0,
         passRate: "0%",
         firstPass: false,
+        baselineFirstPass: false,
+        totalRetestRounds: 0,
         details: [],
       };
     }
 
-    const passCount = tests.filter((t) => t.overallPass).length;
+    const originalTests = tests.filter((t) => !t.recallId);
+    const retestRounds = tests.filter((t) => t.recallId);
+    const passCount = originalTests.filter((t) => t.overallPass).length;
     const firstPass = tests[0].overallPass;
+    const baselineFirstPass =
+      originalTests.length > 0 ? originalTests[0].overallPass : false;
 
     return {
       modelId: motorModelId,
       totalRounds: tests.length,
+      totalOriginalRounds: originalTests.length,
+      totalRetestRounds: retestRounds.length,
       passCount,
-      passRate: ((passCount / tests.length) * 100).toFixed(2) + "%",
+      passRate:
+        originalTests.length > 0
+          ? ((passCount / originalTests.length) * 100).toFixed(2) + "%"
+          : "0%",
       firstPass,
+      baselineFirstPass,
       details: tests.map((t) => ({
         round: t.testRound,
         testCode: t.testCode,
@@ -194,6 +243,7 @@ class StatisticsService {
         measuredPowerDensity: t.measuredPowerDensity,
         measuredControlResponse: t.measuredControlResponse,
         measuredLifespan: t.measuredLifespan,
+        isRecallRetest: !!t.recallId,
       })),
     };
   }
@@ -232,14 +282,24 @@ class StatisticsService {
       include: [{ model: MotorModel, as: "motorModel" }],
     });
 
+    const validOrders = orders.filter((o) => o.recallStatus !== "recalled");
     const factoryAggregation = {};
     let totalQuantity = 0;
     let deliveredQuantity = 0;
+    let recalledQuantity = 0;
+    let recoveredQuantity = 0;
 
-    orders.forEach((order) => {
-      totalQuantity += order.quantity;
-      if (order.status === "delivered") {
-        deliveredQuantity += order.quantity;
+    validOrders.forEach((order) => {
+      const effectiveQty =
+        order.recallStatus === "recovered" ? 0 : order.quantity;
+
+      if (order.recallStatus === "recovered") {
+        recoveredQuantity += order.quantity;
+      }
+
+      totalQuantity += effectiveQty;
+      if (order.status === "delivered" && order.recallStatus !== "recovered") {
+        deliveredQuantity += effectiveQty;
       }
 
       if (!factoryAggregation[order.factoryName]) {
@@ -248,16 +308,25 @@ class StatisticsService {
           totalQuantity: 0,
           orderCount: 0,
           deliveredQuantity: 0,
+          recalledQuantity: 0,
+          recoveredQuantity: 0,
         };
       }
 
-      factoryAggregation[order.factoryName].totalQuantity += order.quantity;
+      factoryAggregation[order.factoryName].totalQuantity += effectiveQty;
       factoryAggregation[order.factoryName].orderCount++;
-      if (order.status === "delivered") {
-        factoryAggregation[order.factoryName].deliveredQuantity +=
+      if (order.recallStatus === "recovered") {
+        factoryAggregation[order.factoryName].recoveredQuantity +=
           order.quantity;
       }
+      if (order.status === "delivered" && order.recallStatus !== "recovered") {
+        factoryAggregation[order.factoryName].deliveredQuantity += effectiveQty;
+      }
     });
+
+    orders
+      .filter((o) => o.recallStatus === "recalled")
+      .forEach((o) => (recalledQuantity += o.quantity));
 
     const factoryList = Object.values(factoryAggregation)
       .map((f) => ({
@@ -281,10 +350,12 @@ class StatisticsService {
           }
         : null,
       summary: {
-        totalOrders: orders.length,
+        totalOrders: validOrders.length,
         totalQuantity,
         deliveredQuantity,
         pendingQuantity: totalQuantity - deliveredQuantity,
+        recalledQuantity,
+        recoveredQuantity,
         deliveryRate:
           totalQuantity > 0
             ? ((deliveredQuantity / totalQuantity) * 100).toFixed(2) + "%"
@@ -510,13 +581,22 @@ class StatisticsService {
     const result = [];
     for (const model of models) {
       const validOrders = model.supplyOrders.filter(
-        (o) => o.status !== "cancelled" && !o.deletedAt,
+        (o) =>
+          o.status !== "cancelled" &&
+          !o.deletedAt &&
+          o.recallStatus !== "recalled",
       );
       const totalDelivered = validOrders
-        .filter((o) => o.status === "delivered")
+        .filter(
+          (o) => o.status === "delivered" && o.recallStatus !== "recovered",
+        )
         .reduce((sum, o) => sum + o.quantity, 0);
       const totalShipped = validOrders
-        .filter((o) => ["shipped", "delivered"].includes(o.status))
+        .filter(
+          (o) =>
+            ["shipped", "delivered"].includes(o.status) &&
+            o.recallStatus !== "recovered",
+        )
         .reduce((sum, o) => sum + o.quantity, 0);
 
       const traces = model.qualityTraces.filter((t) => !t.deletedAt);

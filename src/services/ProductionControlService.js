@@ -401,6 +401,7 @@ class ProductionControlService {
   static async getFactorySupplyStats(startDate, endDate) {
     const where = {
       status: { [Op.ne]: "cancelled" },
+      recallStatus: { [Op.ne]: "recalled" },
     };
 
     if (startDate) {
@@ -413,33 +414,40 @@ class ProductionControlService {
       where.orderDate[Op.lte] = endDate;
     }
 
-    const stats = await SupplyOrder.findAll({
+    const allOrders = await SupplyOrder.findAll({
       where,
-      attributes: [
-        "factoryName",
-        [fn("SUM", col("quantity")), "totalQuantity"],
-        [fn("COUNT", col("id")), "orderCount"],
-      ],
-      group: ["factoryName"],
-      order: [[fn("SUM", col("quantity")), "DESC"]],
+      attributes: ["factoryName", "quantity", "id", "recallStatus"],
     });
 
-    const totalAll = stats.reduce(
-      (sum, s) => sum + parseInt(s.dataValues.totalQuantity),
-      0,
-    );
+    const factoryAgg = {};
+    let totalAll = 0;
 
-    return stats.map((s) => ({
-      factoryName: s.dataValues.factoryName,
-      totalQuantity: parseInt(s.dataValues.totalQuantity),
-      orderCount: parseInt(s.dataValues.orderCount),
-      percentage:
-        totalAll > 0
-          ? ((parseInt(s.dataValues.totalQuantity) / totalAll) * 100).toFixed(
-              2,
-            ) + "%"
-          : "0%",
-    }));
+    for (const order of allOrders) {
+      const effectiveQty =
+        order.recallStatus === "recovered" ? 0 : order.quantity;
+      if (effectiveQty <= 0) continue;
+
+      if (!factoryAgg[order.factoryName]) {
+        factoryAgg[order.factoryName] = {
+          factoryName: order.factoryName,
+          totalQuantity: 0,
+          orderCount: 0,
+        };
+      }
+      factoryAgg[order.factoryName].totalQuantity += effectiveQty;
+      factoryAgg[order.factoryName].orderCount += 1;
+      totalAll += effectiveQty;
+    }
+
+    return Object.values(factoryAgg)
+      .map((s) => ({
+        ...s,
+        percentage:
+          totalAll > 0
+            ? ((s.totalQuantity / totalAll) * 100).toFixed(2) + "%"
+            : "0%",
+      }))
+      .sort((a, b) => b.totalQuantity - a.totalQuantity);
   }
 
   static getCurrentPeriod() {

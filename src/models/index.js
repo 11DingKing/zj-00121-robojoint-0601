@@ -66,6 +66,9 @@ QualityTrace.belongsTo(BenchTest, {
 MotorModel.hasMany(Recall, { foreignKey: "motorModelId", as: "recalls" });
 Recall.belongsTo(MotorModel, { foreignKey: "motorModelId", as: "motorModel" });
 
+Recall.hasMany(BenchTest, { foreignKey: "recallId", as: "retestBenchTests" });
+BenchTest.belongsTo(Recall, { foreignKey: "recallId", as: "relatedRecall" });
+
 QualityTrace.hasOne(Recall, { foreignKey: "qualityTraceId", as: "recall" });
 Recall.belongsTo(QualityTrace, {
   foreignKey: "qualityTraceId",
