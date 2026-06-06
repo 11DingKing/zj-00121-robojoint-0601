@@ -129,6 +129,39 @@ class TestValidationService {
       return { allowed: true };
     }
 
+    if (targetStatus === "recall_suspended") {
+      return { allowed: true, reason: "通过召回流程设置该状态" };
+    }
+
+    if (currentStatus === "recall_suspended") {
+      if (targetStatus === "testing") {
+        return { allowed: true, reason: "召回后进入重新台架验证" };
+      }
+      if (targetStatus === "production") {
+        const allTests = await BenchTest.findAll({
+          where: { motorModelId },
+          order: [["testRound", "ASC"]],
+        });
+        if (allTests.length === 0) {
+          return {
+            allowed: false,
+            reason: "召回后必须先通过重新台架验证才能恢复供货",
+          };
+        }
+        const latestTest = allTests[allTests.length - 1];
+        if (!latestTest.overallPass) {
+          return {
+            allowed: false,
+            reason: "召回后最新台架测试未通过，不能恢复供货",
+          };
+        }
+        return { allowed: true };
+      }
+      if (targetStatus === "rnd" || targetStatus === "qualified") {
+        return { allowed: true };
+      }
+    }
+
     if (targetStatus === "qualified" || targetStatus === "production") {
       const allTests = await BenchTest.findAll({
         where: { motorModelId },
@@ -157,7 +190,10 @@ class TestValidationService {
     }
 
     if (targetStatus === "rnd") {
-      if (currentStatus === "production") {
+      if (
+        currentStatus === "production" ||
+        currentStatus === "recall_suspended"
+      ) {
         const activeOrders = await SupplyOrder.count({
           where: {
             motorModelId,

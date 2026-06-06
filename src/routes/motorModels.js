@@ -159,6 +159,7 @@ router.patch("/:id/status", async (req, res) => {
       "testing",
       "qualified",
       "production",
+      "recall_suspended",
       "obsolete",
     ];
 
@@ -185,7 +186,16 @@ router.patch("/:id/status", async (req, res) => {
       });
     }
 
-    await model.update({ status });
+    const updateData = { status };
+
+    if (status === "recall_suspended") {
+      updateData.isAcceptingOrders = false;
+    } else if (status === "production" || status === "qualified") {
+      updateData.isAcceptingOrders = true;
+      updateData.recallSuspendedReason = null;
+    }
+
+    await model.update(updateData);
 
     res.json({
       success: true,

@@ -1,19 +1,31 @@
-const { SupplyOrder, MotorModel } = require("../models");
+const { SupplyOrder, MotorModel, BenchTest } = require("../models");
 const TestValidationService = require("./TestValidationService");
 const { Op, fn, col } = require("sequelize");
 
 class ProductionControlService {
   static async createSupplyOrder(orderData) {
+    const motorModel = await MotorModel.findByPk(orderData.motorModelId);
+    if (!motorModel) {
+      throw new Error("电机型号不存在");
+    }
+
+    if (!motorModel.isAcceptingOrders) {
+      throw new Error(
+        `该型号当前暂停接受新订单${motorModel.recallSuspendedReason ? "：" + motorModel.recallSuspendedReason : ""}`,
+      );
+    }
+
+    if (motorModel.status === "recall_suspended") {
+      throw new Error(
+        `该型号处于召回暂停状态，不能接单${motorModel.recallSuspendedReason ? "：" + motorModel.recallSuspendedReason : ""}`,
+      );
+    }
+
     const validation = await TestValidationService.canEnterProduction(
       orderData.motorModelId,
     );
     if (!validation.allowed) {
       throw new Error(validation.reason);
-    }
-
-    const motorModel = await MotorModel.findByPk(orderData.motorModelId);
-    if (!motorModel) {
-      throw new Error("电机型号不存在");
     }
 
     const productionPeriod =
@@ -28,8 +40,43 @@ class ProductionControlService {
       throw new Error(capacityCheck.reason);
     }
 
+    let benchTestId = orderData.benchTestId;
+    let measuredParamsSnapshot = orderData.measuredParamsSnapshot;
+    if (!benchTestId) {
+      const latestPassedTest = await BenchTest.findOne({
+        where: {
+          motorModelId: orderData.motorModelId,
+          overallPass: true,
+        },
+        order: [["testRound", "DESC"]],
+      });
+      if (latestPassedTest) {
+        benchTestId = latestPassedTest.id;
+        measuredParamsSnapshot = JSON.stringify({
+          testRound: latestPassedTest.testRound,
+          testCode: latestPassedTest.testCode,
+          testDate: latestPassedTest.testDate,
+          measuredPowerDensity: latestPassedTest.measuredPowerDensity,
+          measuredControlResponse: latestPassedTest.measuredControlResponse,
+          measuredLifespan: latestPassedTest.measuredLifespan,
+        });
+      }
+    }
+
+    const data = { ...orderData };
+    if (data.unitPrice && data.quantity) {
+      data.totalAmount = parseFloat(data.unitPrice) * parseInt(data.quantity);
+    }
+    if (benchTestId) data.benchTestId = benchTestId;
+    if (measuredParamsSnapshot) {
+      data.measuredParamsSnapshot =
+        typeof measuredParamsSnapshot === "object"
+          ? JSON.stringify(measuredParamsSnapshot)
+          : measuredParamsSnapshot;
+    }
+
     const order = await SupplyOrder.create({
-      ...orderData,
+      ...data,
       productionPeriod,
       status: "pending",
     });
@@ -189,6 +236,21 @@ class ProductionControlService {
       this.getCurrentPeriod();
     const newQuantity =
       orderData.quantity !== undefined ? orderData.quantity : order.quantity;
+
+    if (newMotorModelId !== order.motorModelId) {
+      const newMotorModel = await MotorModel.findByPk(newMotorModelId);
+      if (!newMotorModel) {
+        throw new Error("目标电机型号不存在");
+      }
+      if (
+        !newMotorModel.isAcceptingOrders ||
+        newMotorModel.status === "recall_suspended"
+      ) {
+        throw new Error(
+          `目标型号当前暂停接受订单${newMotorModel.recallSuspendedReason ? "：" + newMotorModel.recallSuspendedReason : ""}`,
+        );
+      }
+    }
 
     const motorModelChanged = newMotorModelId !== order.motorModelId;
     const periodChanged = newProductionPeriod !== order.productionPeriod;
