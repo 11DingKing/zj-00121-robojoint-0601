@@ -1,11 +1,12 @@
+const { Op } = require("sequelize");
 const {
   Recall,
   MotorModel,
   SupplyOrder,
   QualityTrace,
-  BenchTest,
-  Op,
+  RDRecord,
 } = require("../models");
+const ModelStageStateMachine = require("./ModelStageStateMachine");
 
 class RecallService {
   static async createRecall(recallData) {
@@ -15,7 +16,7 @@ class RecallService {
     }
 
     const existing = await Recall.findOne({
-      where: { recallCode: recallData.recallCode },
+      where: { recallCode: recallData.recallCode, deletedAt: null },
     });
     if (existing) {
       throw new Error(`召回编号 ${recallData.recallCode} 已存在`);
@@ -25,6 +26,7 @@ class RecallService {
       where: {
         motorModelId: recallData.motorModelId,
         status: { [Op.in]: ["initiated", "in_progress"] },
+        deletedAt: null,
       },
     });
     if (activeRecall) {
@@ -39,7 +41,7 @@ class RecallService {
     });
 
     await this.markAffectedOrders(recall);
-    await this.suspendModelOrders(recall);
+    await ModelStageStateMachine.suspendForRecall(recall.motorModelId, recall);
 
     if (recallData.qualityTraceId) {
       await QualityTrace.update(
@@ -91,17 +93,6 @@ class RecallService {
     return { affectedOrders, affectedQuantity };
   }
 
-  static async suspendModelOrders(recall) {
-    const motorModel = await MotorModel.findByPk(recall.motorModelId);
-    if (!motorModel) return;
-
-    await motorModel.update({
-      status: "recall_suspended",
-      isAcceptingOrders: false,
-      recallSuspendedReason: `召回暂停：${recall.reason}（召回编号：${recall.recallCode}）`,
-    });
-  }
-
   static async getRecallList(query = {}) {
     const { status, motorModelId, level, scope } = query;
     const where = { deletedAt: null };
@@ -140,7 +131,7 @@ class RecallService {
         {
           model: SupplyOrder,
           as: "recalledOrders",
-          include: [{ model: BenchTest, as: "benchTest" }],
+          include: [{ model: require("../models").BenchTest, as: "benchTest" }],
         },
       ],
     });
@@ -211,7 +202,7 @@ class RecallService {
       const modelStatusAfter =
         updateData.modelStatusAfterRecall || recall.modelStatusAfterRecall;
       if (modelStatusAfter) {
-        await this.applyPostRecallModelStatus(
+        await ModelStageStateMachine.applyPostRecallDecision(
           recall.motorModelId,
           modelStatusAfter,
           recall,
@@ -227,62 +218,12 @@ class RecallService {
     return recall;
   }
 
-  static async applyPostRecallModelStatus(
-    motorModelId,
-    statusDecision,
-    recall,
-  ) {
-    const motorModel = await MotorModel.findByPk(motorModelId);
-    if (!motorModel) return;
-
-    switch (statusDecision) {
-      case "suspended":
-        await motorModel.update({
-          status: "recall_suspended",
-          isAcceptingOrders: false,
-        });
-        break;
-
-      case "re_testing":
-        await motorModel.update({
-          status: "testing",
-          isAcceptingOrders: false,
-          recallSuspendedReason: `召回后重新台架验证（原召回：${recall.recallCode}）`,
-        });
-        const rdRecord = await RDRecord.findOne({
-          where: { motorModelId: motorModel.id, deletedAt: null },
-        });
-        if (rdRecord && rdRecord.currentPhase === "completed") {
-          await rdRecord.update({
-            currentPhase: "testing",
-            progress: Math.min(rdRecord.progress, 80),
-            actualEndDate: null,
-          });
-        }
-        break;
-
-      case "resumed":
-        await motorModel.update({
-          status: "production",
-          isAcceptingOrders: true,
-          recallSuspendedReason: null,
-        });
-        break;
-
-      case "obsolete":
-        await motorModel.update({
-          status: "obsolete",
-          isAcceptingOrders: false,
-        });
-        break;
-    }
-  }
-
   static async cancelRecall(recall) {
     const recalledOrders = await SupplyOrder.findAll({
       where: {
         recallId: recall.id,
         recallStatus: "recalled",
+        deletedAt: null,
       },
     });
 
@@ -293,24 +234,10 @@ class RecallService {
       });
     }
 
-    const motorModel = await MotorModel.findByPk(recall.motorModelId);
-    if (motorModel && motorModel.status === "recall_suspended") {
-      const otherActiveRecall = await Recall.findOne({
-        where: {
-          motorModelId: recall.motorModelId,
-          id: { [Op.ne]: recall.id },
-          status: { [Op.in]: ["initiated", "in_progress"] },
-        },
-      });
-
-      if (!otherActiveRecall) {
-        await motorModel.update({
-          status: "production",
-          isAcceptingOrders: true,
-          recallSuspendedReason: null,
-        });
-      }
-    }
+    await ModelStageStateMachine.cancelRecallRestore(
+      recall.motorModelId,
+      recall.id,
+    );
   }
 
   static async updateRecoveredQuantity(recallId, recoveredQuantity) {
@@ -329,7 +256,7 @@ class RecallService {
 
   static async markOrderRecovered(recallId, orderId) {
     const order = await SupplyOrder.findOne({
-      where: { id: orderId, recallId },
+      where: { id: orderId, recallId, deletedAt: null },
     });
     if (!order) {
       throw new Error("该订单不属于此次召回");
@@ -339,7 +266,7 @@ class RecallService {
 
     const recall = await Recall.findByPk(recallId);
     const recoveredOrders = await SupplyOrder.findAll({
-      where: { recallId, recallStatus: "recovered" },
+      where: { recallId, recallStatus: "recovered", deletedAt: null },
     });
     const totalRecovered = recoveredOrders.reduce(
       (sum, o) => sum + o.quantity,

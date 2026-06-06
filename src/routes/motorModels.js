@@ -3,6 +3,7 @@ const router = express.Router();
 const { MotorModel, RDRecord, BenchTest, SupplyOrder } = require("../models");
 const { motorModelSchema, validate } = require("../validations/schemas");
 const TestValidationService = require("../services/TestValidationService");
+const ModelStageStateMachine = require("../services/ModelStageStateMachine");
 
 router.get("/", async (req, res) => {
   try {
@@ -154,48 +155,18 @@ router.put("/:id", async (req, res) => {
 router.patch("/:id/status", async (req, res) => {
   try {
     const { status } = req.body;
-    const validStatuses = [
-      "rnd",
-      "testing",
-      "qualified",
-      "production",
-      "recall_suspended",
-      "obsolete",
-    ];
 
-    if (!validStatuses.includes(status)) {
+    if (!ModelStageStateMachine.getAllStatuses().includes(status)) {
       return res.status(400).json({
         success: false,
-        error: `无效的状态值，必须是: ${validStatuses.join(", ")}`,
+        error: `无效的状态值，必须是: ${ModelStageStateMachine.getAllStatuses().join(", ")}`,
       });
     }
 
-    const model = await MotorModel.findByPk(req.params.id);
-    if (!model) {
-      return res.status(404).json({ success: false, error: "电机型号不存在" });
-    }
-
-    const transitionCheck = await TestValidationService.canTransitionToStatus(
+    const model = await ModelStageStateMachine.transition(
       req.params.id,
       status,
     );
-    if (!transitionCheck.allowed) {
-      return res.status(400).json({
-        success: false,
-        error: transitionCheck.reason,
-      });
-    }
-
-    const updateData = { status };
-
-    if (status === "recall_suspended") {
-      updateData.isAcceptingOrders = false;
-    } else if (status === "production" || status === "qualified") {
-      updateData.isAcceptingOrders = true;
-      updateData.recallSuspendedReason = null;
-    }
-
-    await model.update(updateData);
 
     res.json({
       success: true,
@@ -205,7 +176,10 @@ router.patch("/:id/status", async (req, res) => {
       },
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    if (error.message.includes("不存在")) {
+      return res.status(404).json({ success: false, error: error.message });
+    }
+    res.status(400).json({ success: false, error: error.message });
   }
 });
 

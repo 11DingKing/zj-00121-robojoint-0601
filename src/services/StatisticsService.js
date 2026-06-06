@@ -6,8 +6,10 @@ const {
   QualityTrace,
   Recall,
 } = require("../models");
-const { Op, fn, col, literal } = require("sequelize");
+const { Op } = require("sequelize");
 const ProductionControlService = require("./ProductionControlService");
+const ProductionCapacityLedger = require("./ProductionCapacityLedger");
+const ComplianceJudgmentService = require("./ComplianceJudgmentService");
 
 class StatisticsService {
   static async getOverallStats() {
@@ -249,7 +251,7 @@ class StatisticsService {
   }
 
   static async getFactorySupplyShare(startDate, endDate) {
-    const factoryStats = await ProductionControlService.getFactorySupplyStats(
+    const factoryStats = await ProductionCapacityLedger.getFactorySupplyStats(
       startDate,
       endDate,
     );
@@ -273,96 +275,7 @@ class StatisticsService {
   }
 
   static async getSupplyByModel(motorModelId) {
-    const orders = await SupplyOrder.findAll({
-      where: {
-        motorModelId,
-        deletedAt: null,
-        status: { [Op.ne]: "cancelled" },
-      },
-      include: [{ model: MotorModel, as: "motorModel" }],
-    });
-
-    const validOrders = orders.filter((o) => o.recallStatus !== "recalled");
-    const factoryAggregation = {};
-    let totalQuantity = 0;
-    let deliveredQuantity = 0;
-    let recalledQuantity = 0;
-    let recoveredQuantity = 0;
-
-    validOrders.forEach((order) => {
-      const effectiveQty =
-        order.recallStatus === "recovered" ? 0 : order.quantity;
-
-      if (order.recallStatus === "recovered") {
-        recoveredQuantity += order.quantity;
-      }
-
-      totalQuantity += effectiveQty;
-      if (order.status === "delivered" && order.recallStatus !== "recovered") {
-        deliveredQuantity += effectiveQty;
-      }
-
-      if (!factoryAggregation[order.factoryName]) {
-        factoryAggregation[order.factoryName] = {
-          factoryName: order.factoryName,
-          totalQuantity: 0,
-          orderCount: 0,
-          deliveredQuantity: 0,
-          recalledQuantity: 0,
-          recoveredQuantity: 0,
-        };
-      }
-
-      factoryAggregation[order.factoryName].totalQuantity += effectiveQty;
-      factoryAggregation[order.factoryName].orderCount++;
-      if (order.recallStatus === "recovered") {
-        factoryAggregation[order.factoryName].recoveredQuantity +=
-          order.quantity;
-      }
-      if (order.status === "delivered" && order.recallStatus !== "recovered") {
-        factoryAggregation[order.factoryName].deliveredQuantity += effectiveQty;
-      }
-    });
-
-    orders
-      .filter((o) => o.recallStatus === "recalled")
-      .forEach((o) => (recalledQuantity += o.quantity));
-
-    const factoryList = Object.values(factoryAggregation)
-      .map((f) => ({
-        ...f,
-        percentage:
-          totalQuantity > 0
-            ? ((f.totalQuantity / totalQuantity) * 100).toFixed(2) + "%"
-            : "0%",
-      }))
-      .sort((a, b) => b.totalQuantity - a.totalQuantity);
-
-    const model = await MotorModel.findByPk(motorModelId);
-
-    return {
-      model: model
-        ? {
-            id: model.id,
-            modelCode: model.modelCode,
-            name: model.name,
-            status: model.getStatusText(),
-          }
-        : null,
-      summary: {
-        totalOrders: validOrders.length,
-        totalQuantity,
-        deliveredQuantity,
-        pendingQuantity: totalQuantity - deliveredQuantity,
-        recalledQuantity,
-        recoveredQuantity,
-        deliveryRate:
-          totalQuantity > 0
-            ? ((deliveredQuantity / totalQuantity) * 100).toFixed(2) + "%"
-            : "0%",
-      },
-      factoryDistribution: factoryList,
-    };
+    return await ProductionCapacityLedger.getSupplyByModel(motorModelId);
   }
 
   static async getRNDProgressReport() {
@@ -427,7 +340,7 @@ class StatisticsService {
 
   static async getCapacityUtilizationReport(productionPeriod) {
     const period =
-      productionPeriod || ProductionControlService.getCurrentPeriod();
+      productionPeriod || ProductionCapacityLedger.getCurrentPeriod();
     const models = await MotorModel.findAll({
       where: {
         deletedAt: null,
@@ -440,7 +353,7 @@ class StatisticsService {
     let totalAllocated = 0;
 
     for (const model of models) {
-      const capacity = await ProductionControlService.getPeriodCapacity(
+      const capacity = await ProductionCapacityLedger.getPeriodDetail(
         model.id,
         period,
       );
@@ -580,25 +493,8 @@ class StatisticsService {
 
     const result = [];
     for (const model of models) {
-      const validOrders = model.supplyOrders.filter(
-        (o) =>
-          o.status !== "cancelled" &&
-          !o.deletedAt &&
-          o.recallStatus !== "recalled",
-      );
-      const totalDelivered = validOrders
-        .filter(
-          (o) => o.status === "delivered" && o.recallStatus !== "recovered",
-        )
-        .reduce((sum, o) => sum + o.quantity, 0);
-      const totalShipped = validOrders
-        .filter(
-          (o) =>
-            ["shipped", "delivered"].includes(o.status) &&
-            o.recallStatus !== "recovered",
-        )
-        .reduce((sum, o) => sum + o.quantity, 0);
-
+      const { totalDelivered, totalShipped } =
+        await ProductionCapacityLedger.getFailureRateQuantities(model);
       const traces = model.qualityTraces.filter((t) => !t.deletedAt);
       const faultQuantity = traces.reduce(
         (sum, t) => sum + (t.faultQuantity || 0),
@@ -614,7 +510,7 @@ class StatisticsService {
         (t) => t.conclusion === "usage_issue",
       ).length;
 
-      const recalledOrderCount = validOrders.filter(
+      const recalledOrderCount = (model.supplyOrders || []).filter(
         (o) => o.recallStatus === "recalled" || o.recallStatus === "recovered",
       ).length;
 

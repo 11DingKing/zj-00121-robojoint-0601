@@ -1,3 +1,4 @@
+const { Op } = require("sequelize");
 const {
   QualityTrace,
   SupplyOrder,
@@ -5,8 +6,8 @@ const {
   RDRecord,
   BenchTest,
   Recall,
-  Op,
 } = require("../models");
+const ComplianceJudgmentService = require("./ComplianceJudgmentService");
 
 class QualityTraceService {
   static async createQualityTrace(traceData) {
@@ -235,10 +236,7 @@ class QualityTraceService {
         suggestions.push("该批次绑定的台架测试当时未完全通过，存在设计隐患");
       }
 
-      const allPass =
-        benchTest.powerDensityPass &&
-        benchTest.controlResponsePass &&
-        benchTest.lifespanPass;
+      const allPass = ComplianceJudgmentService.checkAllMetricsPass(benchTest);
       if (!allPass) {
         likelihood.designDefect += 20;
         suggestions.push("台架测试存在单项指标未达标情况");

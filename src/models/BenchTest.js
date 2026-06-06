@@ -103,14 +103,19 @@ const BenchTest = sequelize.define(
 );
 
 BenchTest.prototype.evaluateTest = function (targets) {
-  this.powerDensityPass =
-    parseFloat(this.measuredPowerDensity) >= parseFloat(targets.powerDensity);
-  this.controlResponsePass =
-    parseInt(this.measuredControlResponse) <= parseInt(targets.controlResponse);
-  this.lifespanPass =
-    parseInt(this.measuredLifespan) >= parseInt(targets.lifespan);
-  this.overallPass =
-    this.powerDensityPass && this.controlResponsePass && this.lifespanPass;
+  const ComplianceJudgmentService = require("../services/ComplianceJudgmentService");
+  const judgment = ComplianceJudgmentService.judgeMetrics(
+    {
+      measuredPowerDensity: this.measuredPowerDensity,
+      measuredControlResponse: this.measuredControlResponse,
+      measuredLifespan: this.measuredLifespan,
+    },
+    targets,
+  );
+  for (const [field, value] of Object.entries(judgment.perMetric)) {
+    this[field] = value;
+  }
+  this.overallPass = judgment.overallPass;
   return this.overallPass;
 };
 

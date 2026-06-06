@@ -1,6 +1,7 @@
 const { SupplyOrder, MotorModel, BenchTest } = require("../models");
 const TestValidationService = require("./TestValidationService");
-const { Op, fn, col } = require("sequelize");
+const ProductionCapacityLedger = require("./ProductionCapacityLedger");
+const ModelStageStateMachine = require("./ModelStageStateMachine");
 
 class ProductionControlService {
   static async createSupplyOrder(orderData) {
@@ -29,13 +30,13 @@ class ProductionControlService {
     }
 
     const productionPeriod =
-      orderData.productionPeriod || this.getCurrentPeriod();
-    const capacityCheck = await this.checkCapacity(
+      orderData.productionPeriod || ProductionCapacityLedger.getCurrentPeriod();
+
+    const capacityCheck = await ProductionCapacityLedger.checkAvailability(
       orderData.motorModelId,
       orderData.quantity,
       productionPeriod,
     );
-
     if (!capacityCheck.allowed) {
       throw new Error(capacityCheck.reason);
     }
@@ -47,6 +48,7 @@ class ProductionControlService {
         where: {
           motorModelId: orderData.motorModelId,
           overallPass: true,
+          deletedAt: null,
         },
         order: [["testRound", "DESC"]],
       });
@@ -81,10 +83,9 @@ class ProductionControlService {
       status: "pending",
     });
 
-    if (motorModel.status === "qualified") {
-      motorModel.status = "production";
-      await motorModel.save();
-    }
+    await ModelStageStateMachine.markFirstOrderEnteredProduction(
+      orderData.motorModelId,
+    );
 
     return order;
   }
@@ -94,126 +95,26 @@ class ProductionControlService {
     requestedQuantity,
     productionPeriod,
   ) {
-    const motorModel = await MotorModel.findByPk(motorModelId);
-    if (!motorModel) {
-      return { allowed: false, reason: "电机型号不存在" };
-    }
-
-    const capacity = motorModel.productionCapacity;
-
-    const existingOrders = await SupplyOrder.findAll({
-      where: {
-        motorModelId,
-        productionPeriod,
-        status: { [Op.ne]: "cancelled" },
-      },
-    });
-
-    const allocatedQuantity = existingOrders.reduce(
-      (sum, order) => sum + order.quantity,
-      0,
+    return await ProductionCapacityLedger.checkAvailability(
+      motorModelId,
+      requestedQuantity,
+      productionPeriod,
     );
-    const remainingCapacity = capacity - allocatedQuantity;
-
-    if (requestedQuantity > remainingCapacity) {
-      return {
-        allowed: false,
-        reason: `产能不足：${productionPeriod}期产能上限为${capacity}台，已分配${allocatedQuantity}台，剩余${remainingCapacity}台，请求${requestedQuantity}台超出产能`,
-        currentAllocation: {
-          capacity,
-          allocated: allocatedQuantity,
-          remaining: remainingCapacity,
-          requested: requestedQuantity,
-        },
-      };
-    }
-
-    return {
-      allowed: true,
-      currentAllocation: {
-        capacity,
-        allocated: allocatedQuantity,
-        remaining: remainingCapacity,
-        requested: requestedQuantity,
-      },
-    };
   }
 
   static async getPeriodCapacity(motorModelId, productionPeriod) {
-    const motorModel = await MotorModel.findByPk(motorModelId);
-    if (!motorModel) {
-      throw new Error("电机型号不存在");
-    }
-
-    const existingOrders = await SupplyOrder.findAll({
-      where: {
-        motorModelId,
-        productionPeriod,
-        status: { [Op.ne]: "cancelled" },
-      },
-    });
-
-    const allocatedQuantity = existingOrders.reduce(
-      (sum, order) => sum + order.quantity,
-      0,
-    );
-
-    return {
-      modelCode: motorModel.modelCode,
-      modelName: motorModel.name,
+    return await ProductionCapacityLedger.getPeriodDetail(
+      motorModelId,
       productionPeriod,
-      capacity: motorModel.productionCapacity,
-      allocated: allocatedQuantity,
-      remaining: motorModel.productionCapacity - allocatedQuantity,
-      utilization:
-        ((allocatedQuantity / motorModel.productionCapacity) * 100).toFixed(2) +
-        "%",
-      orders: existingOrders.map((o) => ({
-        orderCode: o.orderCode,
-        factoryName: o.factoryName,
-        quantity: o.quantity,
-        status: o.getStatusText(),
-      })),
-    };
+    );
   }
 
   static async getCumulativeSupply(motorModelId, startPeriod, endPeriod) {
-    const where = {
+    return await ProductionCapacityLedger.getCumulative(
       motorModelId,
-      status: { [Op.ne]: "cancelled" },
-    };
-
-    if (startPeriod) {
-      where.productionPeriod = where.productionPeriod || {};
-      where.productionPeriod[Op.gte] = startPeriod;
-    }
-
-    if (endPeriod) {
-      where.productionPeriod = where.productionPeriod || {};
-      where.productionPeriod[Op.lte] = endPeriod;
-    }
-
-    const orders = await SupplyOrder.findAll({ where });
-
-    const totalQuantity = orders.reduce((sum, o) => sum + o.quantity, 0);
-    const deliveredQuantity = orders
-      .filter((o) => o.status === "delivered")
-      .reduce((sum, o) => sum + o.quantity, 0);
-
-    return {
-      totalQuantity,
-      deliveredQuantity,
-      pendingQuantity: totalQuantity - deliveredQuantity,
-      orderCount: orders.length,
-      orders: orders.map((o) => ({
-        orderCode: o.orderCode,
-        factoryName: o.factoryName,
-        quantity: o.quantity,
-        productionPeriod: o.productionPeriod,
-        status: o.getStatusText(),
-        isArrived: o.isArrived,
-      })),
-    };
+      startPeriod,
+      endPeriod,
+    );
   }
 
   static async updateSupplyOrder(orderId, orderData) {
@@ -233,7 +134,7 @@ class ProductionControlService {
     const newProductionPeriod =
       orderData.productionPeriod ||
       order.productionPeriod ||
-      this.getCurrentPeriod();
+      ProductionCapacityLedger.getCurrentPeriod();
     const newQuantity =
       orderData.quantity !== undefined ? orderData.quantity : order.quantity;
 
@@ -265,13 +166,12 @@ class ProductionControlService {
         }
       }
 
-      const capacityCheck = await this.checkCapacityWithExclusion(
+      const capacityCheck = await ProductionCapacityLedger.checkAvailability(
         newMotorModelId,
         newQuantity,
         newProductionPeriod,
         orderId,
       );
-
       if (!capacityCheck.allowed) {
         throw new Error(capacityCheck.reason);
       }
@@ -297,69 +197,12 @@ class ProductionControlService {
     await order.update(data);
 
     if (motorModelChanged) {
-      const motorModel = await MotorModel.findByPk(newMotorModelId);
-      if (motorModel && motorModel.status === "qualified") {
-        motorModel.status = "production";
-        await motorModel.save();
-      }
+      await ModelStageStateMachine.markFirstOrderEnteredProduction(
+        newMotorModelId,
+      );
     }
 
     return order;
-  }
-
-  static async checkCapacityWithExclusion(
-    motorModelId,
-    requestedQuantity,
-    productionPeriod,
-    excludeOrderId,
-  ) {
-    const motorModel = await MotorModel.findByPk(motorModelId);
-    if (!motorModel) {
-      return { allowed: false, reason: "电机型号不存在" };
-    }
-
-    const capacity = motorModel.productionCapacity;
-
-    const where = {
-      motorModelId,
-      productionPeriod,
-      status: { [Op.ne]: "cancelled" },
-    };
-
-    if (excludeOrderId) {
-      where.id = { [Op.ne]: excludeOrderId };
-    }
-
-    const existingOrders = await SupplyOrder.findAll({ where });
-
-    const allocatedQuantity = existingOrders.reduce(
-      (sum, o) => sum + o.quantity,
-      0,
-    );
-    const remainingCapacity = capacity - allocatedQuantity;
-
-    if (requestedQuantity > remainingCapacity) {
-      return {
-        allowed: false,
-        reason: `产能不足：${productionPeriod}期产能上限为${capacity}台，已分配${allocatedQuantity}台，剩余${remainingCapacity}台，请求${requestedQuantity}台超出产能`,
-        currentAllocation: {
-          capacity,
-          allocated: allocatedQuantity,
-          remaining: remainingCapacity,
-          requested: requestedQuantity,
-        },
-      };
-    }
-
-    return {
-      allowed: true,
-      currentAllocation: {
-        capacity,
-        allocated: allocatedQuantity,
-        remaining: remainingCapacity,
-        requested: requestedQuantity,
-      },
-    };
   }
 
   static async updateOrderStatus(orderId, newStatus, arrivalInfo = {}) {
@@ -399,60 +242,14 @@ class ProductionControlService {
   }
 
   static async getFactorySupplyStats(startDate, endDate) {
-    const where = {
-      status: { [Op.ne]: "cancelled" },
-      recallStatus: { [Op.ne]: "recalled" },
-    };
-
-    if (startDate) {
-      where.orderDate = where.orderDate || {};
-      where.orderDate[Op.gte] = startDate;
-    }
-
-    if (endDate) {
-      where.orderDate = where.orderDate || {};
-      where.orderDate[Op.lte] = endDate;
-    }
-
-    const allOrders = await SupplyOrder.findAll({
-      where,
-      attributes: ["factoryName", "quantity", "id", "recallStatus"],
-    });
-
-    const factoryAgg = {};
-    let totalAll = 0;
-
-    for (const order of allOrders) {
-      const effectiveQty =
-        order.recallStatus === "recovered" ? 0 : order.quantity;
-      if (effectiveQty <= 0) continue;
-
-      if (!factoryAgg[order.factoryName]) {
-        factoryAgg[order.factoryName] = {
-          factoryName: order.factoryName,
-          totalQuantity: 0,
-          orderCount: 0,
-        };
-      }
-      factoryAgg[order.factoryName].totalQuantity += effectiveQty;
-      factoryAgg[order.factoryName].orderCount += 1;
-      totalAll += effectiveQty;
-    }
-
-    return Object.values(factoryAgg)
-      .map((s) => ({
-        ...s,
-        percentage:
-          totalAll > 0
-            ? ((s.totalQuantity / totalAll) * 100).toFixed(2) + "%"
-            : "0%",
-      }))
-      .sort((a, b) => b.totalQuantity - a.totalQuantity);
+    return await ProductionCapacityLedger.getFactorySupplyStats(
+      startDate,
+      endDate,
+    );
   }
 
   static getCurrentPeriod() {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    return ProductionCapacityLedger.getCurrentPeriod();
   }
 
   static getStatusText(status) {
